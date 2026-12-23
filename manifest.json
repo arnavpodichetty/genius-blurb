@@ -1,13 +1,22 @@
 [
   {
     "name": "Genius Blurb",
-    "description": "Brings Genius annotations into Spotify — song descriptions, lyric annotations, and song facts.",
+    "description": "Genius in Spotify: what a song is about, live annotations for the line that's playing, song facts, and share images.",
     "preview": "screenshot.png",
     "main": "geniusBlurb.js",
     "readme": "README.md",
     "authors": [
-      { "name": "quatic", "url": "https://github.com/arnavpodichetty" }
+      {
+        "name": "quatic",
+        "url": "https://github.com/arnavpodichetty"
+      }
     ],
-    "tags": ["genius", "lyrics", "annotations", "songs"]
+    "tags": [
+      "genius",
+      "lyrics",
+      "annotations",
+      "songs",
+      "share"
+    ]
   }
 ]
