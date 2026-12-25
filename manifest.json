@@ -2,7 +2,7 @@
   {
     "name": "Genius Blurb",
     "description": "Genius in Spotify: what a song is about, live annotations for the line that's playing, song facts, and share images.",
-    "preview": "screenshot.png",
+    "preview": "images/screenshot.png",
     "main": "geniusBlurb.js",
     "readme": "README.md",
     "authors": [

@@ -2,9 +2,9 @@
 
 A [Spicetify](https://spicetify.app) extension that brings Genius into Spotify desktop: what a song is about, what each lyric means as it plays, and the facts behind the track.
 
-![Genius Blurb](screenshot.png)
+![Genius Blurb](images/screenshot.png)
 
-![Sharing a song as an image](share-screenshot.png)
+![Sharing a song as an image](images/share-screenshot.png)
 
 ## What it does
 
@@ -34,7 +34,7 @@ Genius Blurb needs a free Genius API token.
 
 1. Click the Genius logo in the playbar, next to the lyrics button.
 
-   ![The Genius button in the playbar](playbar-screenshot.png)
+   ![The Genius button in the playbar](images/playbar-screenshot.png)
 
 2. Create a token at [genius.com/api-clients](https://genius.com/api-clients). Make a new API client, then click **Generate Access Token**.
 3. In the panel, click **Set up API token**, paste the token, and click **Save**. It's stored only on your computer and only sent to Genius.
