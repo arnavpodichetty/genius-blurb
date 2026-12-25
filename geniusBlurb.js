@@ -7,6 +7,7 @@
 
 const TOKEN_KEY = "geniusBlurb:token";
 const CACHE_KEY = "geniusBlurb:cache";
+const CACHE_VERSION = 6;
 
 const RELATIONSHIP_LABELS = {
   samples: "Samples",
@@ -92,12 +93,124 @@ async function geniusFetch(url) {
   return res.json();
 }
 
-async function searchGenius(title, artist) {
-  const query = encodeURIComponent(`${title} ${artist}`);
-  const data = await geniusFetch(`https://api.genius.com/search?q=${query}`);
-  const hits = data?.response?.hits;
-  if (!hits || hits.length === 0) return null;
-  return hits[0].result;
+// Spotify titles carry version info Genius doesn't use ("- 2005 Remaster",
+// "- From \"Avengers: Doomsday\"", "(feat. X)"), which throws the search off.
+function cleanTitle(title) {
+  return title
+    .replace(/\s+-\s+.*$/, "")
+    .replace(/\s*[([][^)\]]*\b(feat|ft|with|from|remaster(ed)?|live|edit|mono|stereo|bonus|demo|deluxe|anniversary)\b[^)\]]*[)\]]/gi, "")
+    .trim() || title;
+}
+
+function looseKey(s) {
+  return String(s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/&/g, "and").replace(/^the\s+/, "").replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function titleWords(s) {
+  return new Set(cleanTitle(String(s || "")).normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    // \p{M} keeps marks inside words, so a decomposed "ド" doesn't split "アイドル" apart.
+    .toLowerCase().replace(/&/g, " and ").split(/[^\p{L}\p{N}\p{M}]+/u).filter(Boolean));
+}
+
+function titleScore(a, b) {
+  const wa = titleWords(a);
+  const wb = titleWords(b);
+  if (!wa.size || !wb.size) return 0;
+  let shared = 0;
+  for (const w of wa) if (wb.has(w)) shared++;
+  return shared / Math.max(wa.size, wb.size);
+}
+
+// One of the Spotify artists has to be credited on the Genius page.
+function artistMatches(result, artists) {
+  const credited = [
+    result.primary_artist?.name,
+    ...(result.primary_artists || []).map((a) => a.name),
+    ...(result.featured_artists || []).map((a) => a.name),
+  ].map(looseKey).filter(Boolean);
+  const names = looseKey(result.artist_names);
+  return artists.some((a) => {
+    const k = looseKey(a);
+    return k && (credited.includes(k) || (k.length >= 3 && names.includes(k)));
+  });
+}
+
+// Version words in the extra part of a title: "Song (Demo)", "Song - Live; Acoustic".
+const VERSION_WORDS = ["live", "demo", "acoustic", "remix", "mix", "edit", "instrumental", "unplugged", "session", "rehearsal", "orchestral", "piano", "a cappella", "sped up", "slowed"];
+
+function versionMarks(title) {
+  const t = String(title || "").toLowerCase();
+  const extra = [...t.matchAll(/[([]([^)\]]*)[)\]]/g)].map((m) => m[1]).join(" ") + " " + (t.match(/\s-\s(.*)$/)?.[1] || "");
+  return new Set(VERSION_WORDS.filter((w) => new RegExp(`\\b${w}\\b`).test(extra)));
+}
+
+// Cleaned titles tie between "Song" and "Song (Demo)"; prefer the page whose
+// version words match the track being played (none = the original).
+function versionFit(spotifyTitle, geniusTitle) {
+  const want = versionMarks(spotifyTitle);
+  const have = versionMarks(geniusTitle);
+  let fit = 0;
+  for (const w of have) fit += want.has(w) ? 1 : -1;
+  return fit;
+}
+
+// Every plausible result for the track, best first.
+function rankHits(hits, title, artists, rawTitle = title) {
+  const ranked = [];
+  for (const { result } of hits || []) {
+    if (!result) continue;
+    // Translation and romanization pages ("Genius English Translations", "Genius Türkçe Çeviriler"…)
+    if (/^genius\b/i.test(result.primary_artist?.name || "")) continue;
+    if (!artistMatches(result, artists)) continue;
+    const base = titleScore(title, result.title);
+    if (base < 0.5) continue;
+    ranked.push({ result, score: base + 0.25 * versionFit(rawTitle, result.title) });
+  }
+  return ranked.sort((a, b) => b.score - a.score).map((r) => r.result);
+}
+
+async function searchGenius(title, artists) {
+  const clean = cleanTitle(title);
+  const queries = [`${clean} ${artists[0] || ""}`.trim(), clean];
+  const found = [];
+  for (const q of [...new Set(queries)]) {
+    let data;
+    try {
+      data = await geniusFetch(`https://api.genius.com/search?per_page=20&q=${encodeURIComponent(q)}`);
+    } catch (e) {
+      // The second search is only a fallback: keep what the first one found if it fails.
+      if (!found.length || e.message === "NO_TOKEN" || e.message === "BAD_TOKEN") throw e;
+      break;
+    }
+    for (const r of rankHits(data?.response?.hits, clean, artists, title)) {
+      if (!found.some((f) => f.id === r.id)) found.push(r);
+    }
+    // Stop once there's a plain (non-live/demo) page; otherwise the wider search may find the original.
+    if (found.some((r) => !versionMarks(r.title).size)) break;
+  }
+  return found;
+}
+
+// Live and demo pages all look alike by title ("Uprising (Live)" could be any concert), so
+// only use one when its Genius album is the release being played and it has a description;
+// otherwise prefer the original song. If Genius only has version pages, the best one still beats nothing.
+async function chooseSong(candidates, releaseName) {
+  const details = new Map();
+  const load = async (c) => {
+    if (!details.has(c.id)) details.set(c.id, await getSongDetails(c.id));
+    return details.get(c.id);
+  };
+  let checked = 0;
+  for (const c of candidates) {
+    if (!versionMarks(c.title).size) return load(c);
+    if (checked++ >= 3 || !releaseName) continue;
+    const song = await load(c);
+    // An empty live/demo page is less useful than the original with its description.
+    const desc = song?.description?.plain?.trim();
+    if (song?.album?.name && sameRelease(song.album.name, releaseName) && desc && desc !== "?") return song;
+  }
+  return candidates.length ? load(candidates[0]) : null;
 }
 
 async function getSongDetails(songId) {
@@ -144,6 +257,79 @@ async function fetchLyrics(spotifyTrackId) {
   } catch {
     return null;
   }
+}
+
+// ── Release type (album / single / EP) from Spotify ─────────────────────────────
+const RELEASE_LABELS = { ALBUM: "Album", SINGLE: "Single", EP: "EP", COMPILATION: "Compilation" };
+
+async function fetchReleaseInfo(albumUri) {
+  if (!albumUri?.startsWith("spotify:album:")) return null; // local files, podcasts
+  try {
+    const def = Spicetify.GraphQL?.Definitions?.getAlbum;
+    if (def && Spicetify.GraphQL.Request) {
+      const res = await Spicetify.GraphQL.Request(def, {
+        uri: albumUri,
+        locale: Spicetify.Locale?.getLocale?.() || "",
+        offset: 0,
+        limit: 1,
+      });
+      const album = res?.data?.albumUnion;
+      if (album?.type) return { name: album.name || "", type: String(album.type).toUpperCase() };
+    }
+  } catch {}
+  try {
+    const id = albumUri.split(":")[2];
+    const album = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/albums/${id}`);
+    if (album?.album_type) return { name: album.name || "", type: String(album.album_type).toUpperCase() };
+  } catch {}
+  return null;
+}
+
+// The release a song belongs to: the album or EP it's on, even if it came out as a single
+// first; "Single" only if it never went on one. Compilations don't count.
+//  1. Played from an album/EP on Spotify: that's it.
+//  2. Otherwise Genius's album for the song, if it's the artist's own (not a compilation)
+//     and not just the single itself (Genius often calls EPs albums, so that's the default).
+//  3. Otherwise it's a single.
+function releaseFact(release, geniusAlbum, artists, trackTitle) {
+  if (release && (release.type === "ALBUM" || release.type === "EP") && release.name) {
+    return { label: RELEASE_LABELS[release.type], name: release.name };
+  }
+  const gName = geniusAlbum?.name?.replace(EDITION_SUFFIX, "").trim();
+  const singleName = release?.type === "SINGLE" ? release.name : "";
+  const own = gName && !["compilation", "single"].includes(geniusAlbum.album_type) && albumByArtist(geniusAlbum, artists);
+  const gLabel = geniusAlbum?.album_type === "ep" ? "EP" : "Album";
+  const isTheSingle = gName && ((singleName && sameRelease(gName, singleName)) || sameRelease(gName, trackTitle));
+  if (own && !isTheSingle) return { label: gLabel, name: gName };
+  if (release) return { label: "Single", name: singleName || trackTitle };
+  // No Spotify info (local file, lookup failed): Genius's album unless it's a compilation.
+  return own ? { label: gLabel, name: gName } : null;
+}
+
+// "dont smile at me (Japanese Import)" → "dont smile at me"
+const EDITION_SUFFIX = /\s*[([][^)\]]*\b(import|edition|deluxe|expanded|bonus)\b[^)\]]*[)\]]\s*$/i;
+
+function albumByArtist(album, artists) {
+  const names = [album.artist?.name, ...(album.primary_artists || []).map((a) => a.name)].map(looseKey).join("|");
+  return artists.some((a) => {
+    const k = looseKey(a);
+    return k.length >= 2 && names.includes(k);
+  });
+}
+
+// Genius and Spotify can name a release differently ("Hyper Music/Feeling Good" vs
+// "Feeling Good / Hyper Music"), so compare the words.
+function releaseWords(name) {
+  return new Set(name.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+}
+
+function sameRelease(a, b) {
+  const wa = releaseWords(a);
+  const wb = releaseWords(b);
+  if (!wa.size || !wb.size) return false;
+  let shared = 0;
+  for (const w of wa) if (wb.has(w)) shared++;
+  return shared / Math.max(wa.size, wb.size) >= 0.8;
 }
 
 // ── Line ↔ annotation matching ──────────────────────────────────────────────────
@@ -196,7 +382,9 @@ function loadCache() {
 }
 
 function getCached(trackId) {
-  return loadCache()[trackId] || null;
+  const hit = loadCache()[trackId];
+  // Entries saved by an older version (no release label, looser song matching) are refetched.
+  return hit && hit.v === CACHE_VERSION ? hit : null;
 }
 
 function setCache(trackId, data) {
@@ -220,9 +408,16 @@ function setCache(trackId, data) {
 // A song change both renders the panel and prefetches; share one request per track.
 const inflight = new Map();
 
+// Only music gets looked up: podcast episodes, audiobook chapters and ads are skipped.
+function isSong(meta) {
+  const uri = meta?.uri || "";
+  if (meta?.type === "episode") return false;
+  return uri.startsWith("spotify:track:") || uri.startsWith("spotify:local:");
+}
+
 async function fetchGeniusData() {
   const meta = Spicetify.Player.data?.item;
-  if (!meta) return null;
+  if (!isSong(meta)) return null;
 
   const trackId = meta.uri;
   const cached = getCached(trackId);
@@ -236,29 +431,31 @@ async function fetchGeniusData() {
 
 async function loadGeniusData(meta) {
   const title = meta.name;
-  const artist = meta.artists?.[0]?.name || "";
   const trackId = meta.uri;
 
-  const [result, lyrics] = await Promise.all([
-    searchGenius(title, artist),
+  const [candidates, lyrics, release] = await Promise.all([
+    searchGenius(title, (meta.artists || []).map((a) => a.name).filter(Boolean)),
     fetchLyrics(trackId.split(":")[2]),
+    fetchReleaseInfo(meta.album?.uri),
   ]);
-  if (!result) return null;
-
-  const song = await getSongDetails(result.id);
+  const song = await chooseSong(candidates, release?.name || meta.album?.name);
   if (!song) return null;
 
   // Only worth fetching per-line annotations if we have timestamps to sync them to.
   const referents = lyrics ? await fetchReferents(song.id) : [];
 
   const desc = song.description?.plain?.trim();
+  const { label: albumLabel = "Album", name: album = null } =
+    releaseFact(release, song.album, (meta.artists || []).map((a) => a.name), cleanTitle(title)) || {};
   const payload = {
+    v: CACHE_VERSION,
     title: song.title,
     artist: song.primary_artist?.name,
     description: (!desc || desc === "?") ? null : desc,
     url: song.url,
     thumbnail: song.song_art_image_thumbnail_url,
-    album: song.album?.name || null,
+    album,
+    albumLabel,
     releaseDate: song.release_date || null,
     producers: (song.producer_artists || []).map((a) => a.name).filter(Boolean),
     writers: (song.writer_artists || []).map((a) => a.name).filter(Boolean),
@@ -909,6 +1106,11 @@ async function renderPanel() {
   setHeader(title, artist, spotifyArt(meta));
   applyTint(meta);
 
+  if (!isSong(meta)) {
+    setBodyState("empty", "Not a song", "Genius info is only for music, not podcasts or audiobooks.");
+    return;
+  }
+
   // No token means nothing on screen is trustworthy — not even cached facts.
   if (!getToken()) {
     showTokenPrompt();
@@ -1020,7 +1222,7 @@ function renderFacts(data) {
   const container = document.getElementById("genius-panel-facts");
   const rows = [];
 
-  if (data.album) rows.push(factRow("Album", escapeHtml(data.album)));
+  if (data.album) rows.push(factRow(data.albumLabel || "Album", escapeHtml(data.album)));
   if (data.releaseDate) rows.push(factRow("Released", escapeHtml(formatReleaseDate(data.releaseDate))));
   if (data.producers?.length) {
     rows.push(factRow(data.producers.length > 1 ? "Producers" : "Producer", escapeHtml(data.producers.join(", "))));
@@ -1210,7 +1412,7 @@ function drawTinted(ctx, img, x, y, w, h, color, crop) {
 
 function shareFacts(data) {
   const rows = [];
-  if (data.album) rows.push(["Album", data.album]);
+  if (data.album) rows.push([data.albumLabel || "Album", data.album]);
   if (data.releaseDate) rows.push(["Released", formatReleaseDate(data.releaseDate)]);
   if (data.producers?.length) rows.push([data.producers.length > 1 ? "Producers" : "Producer", data.producers.join(", ")]);
   if (data.writers?.length && rows.length < 3) rows.push([data.writers.length > 1 ? "Writers" : "Writer", data.writers.join(", ")]);
